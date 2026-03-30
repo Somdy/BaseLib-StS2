@@ -1,24 +1,21 @@
-﻿using MegaCrit.Sts2.Core.Entities.Cards;
+﻿namespace BaseLib.Config;
 
-namespace BaseLib.Config;
-
+[HoverTipsByDefault]
 internal class BaseLibConfig : SimpleModConfig
 {
-    public static bool Test { get; set; } = true;
+    [ConfigSection("LogSection")]
+    public static bool OpenLogWindowOnStartup { get; set; } = false;
 
-    public static CardKeyword Keyword { get; set; } = CardKeyword.None;
-    /*public static bool One { get; set; } = true;
-    public static bool Two { get; set; } = true;
-    public static bool Three { get; set; } = true;
-    public static bool Testing { get; set; } = true;
-    public static bool A { get; set; } = true;
-    public static bool B { get; set; } = true;
-    public static bool C { get; set; } = true;
-    public static bool D { get; set; } = true;
-    public static bool E { get; set; } = true;
-    public static bool F { get; set; } = true;
-    public static bool G { get; set; } = true;
-    public static bool H { get; set; } = true;
-    public static bool I { get; set; } = true;
-    public static bool J { get; set; } = true;*/
+    [SliderRange(128, 2048, 64)]
+    [SliderLabelFormat("{0:0} lines")]
+    public static double LimitedLogSize { get; set; } = 256;
+
+    [SliderRange(8, 48)]
+    [SliderLabelFormat("{0:0} px")]
+    public static double LogFontSize { get; set; } = 14;
+
+    [ConfigHideInUI] public static int LastLogLevel { get; set; } = 3; // Default to Info
+    [ConfigHideInUI] public static bool LogUseRegex { get; set; } = false;
+    [ConfigHideInUI] public static bool LogInvertFilter { get; set; } = false;
+    [ConfigHideInUI] public static string LogLastFilter { get; set; } = "";
 }

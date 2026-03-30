@@ -4,50 +4,98 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using BaseLib.Config.UI;
 using BaseLib.Extensions;
-using BaseLib.Utils;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
-using Environment = System.Environment;
 
 namespace BaseLib.Config;
+
+// NMainMenu is recreated every time you return from a run, etc., so this isn't a run-once as it seems.
+// We also check for errors when exiting the mod config submenu, as that won't trigger this code.
+[HarmonyPatch(typeof(NMainMenu), nameof(NMainMenu._Ready))]
+public static class NMainMenu_Ready_Patch
+{
+    public static void Postfix()
+    {
+        if (ModConfig.ModConfigLogger.PendingUserMessages.Count == 0) return;
+        Callable.From(ModConfig.ShowAndClearPendingErrors).CallDeferred();
+    }
+}
 
 public abstract partial class ModConfig
 {
     private const string SettingsTheme = "res://themes/settings_screen_line_header.tres";
+
+    /// <summary>
+    /// Event that fires when <see cref="Changed()"/> is called. Custom controls must call Changed() when mutating
+    /// a property.
+    /// </summary>
     public event EventHandler? ConfigChanged;
+    public event Action? OnConfigReloaded;
+    public void ConfigReloaded() => OnConfigReloaded?.Invoke();
 
     private readonly string _path;
+    public string ModPrefix { get; private set; }
+
+    private readonly string _modConfigName;
+    private bool _savingDisabled;
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private CancellationTokenSource? _saveDebounceToken;
+    private readonly SemaphoreSlim _saveLock = new SemaphoreSlim(1, 1);
 
     protected readonly List<PropertyInfo> ConfigProperties = [];
+    private readonly Dictionary<string, object?> _defaultValues = new();
+
+    public static class ModConfigLogger
+    {
+        public static List<string> PendingUserMessages { get; } = [];
+
+        /// <summary>
+        /// Show a message in the console, and optionally in the GUI. Only use showInGui=true if truly necessary;
+        /// players won't enjoy having warnings/errors shoved in their faces unless it's something that truly impacts them.
+        /// </summary>
+        public static void Warn(string message, bool showInGui = false)
+        {
+            MainFile.Logger.Warn(message);
+            if (showInGui && !PendingUserMessages.Contains(message)) PendingUserMessages.Add(message);
+        }
+
+        /// <inheritdoc cref="Warn" />
+        public static void Error(string message, bool showInGui = true)
+        {
+            MainFile.Logger.Error(message);
+            if (showInGui && !PendingUserMessages.Contains(message)) PendingUserMessages.Add(message);
+        }
+    }
 
     public ModConfig(string? filename = null)
     {
-        _path = GetType().GetRootNamespace();
-        if (_path == "") _path = "Unknown";
-        
-        _path = SpecialCharRegex().Replace(_path, "");
-        
-        filename = filename == null ? _path : SpecialCharRegex().Replace(filename, "");
+        ModPrefix = GetType().GetPrefix();
+        _modConfigName = GetType().FullName ?? "unknown";
+        var rootNamespace = GetType().GetRootNamespace();
+
+        if (string.IsNullOrEmpty(rootNamespace) && string.IsNullOrEmpty(filename))
+        {
+            var message = "Cannot determine a safe configuration file path for " +
+                          $"{_modConfigName} (assembly {GetType().Assembly.GetName().Name}). " +
+                          "You must either place your configuration class inside a namespace, " +
+                          "or explicitly provide a filename in the constructor.";
+            ModConfigLogger.Error(message); // Shows it in the GUI when opening ANY mod config menu
+            throw new InvalidOperationException(message);
+        }
+
+        var defaultFilename = SpecialCharRegex().Replace(rootNamespace, "");
+
+        filename = filename == null ? defaultFilename : SpecialCharRegex().Replace(filename, "");
         if (!filename.Contains('.')) filename += ".cfg";
 
-        string? appData;
-        if (OperatingSystem.IsAndroid() || OperatingSystem.IsIOS())
-        {
-            // On Android, use Godot's user data directory
-            appData = OS.GetUserDataDir();
-        }
-        else
-        {
-            appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (appData == "") appData = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
-        }   
-        var libFolder = OperatingSystem.IsMacOS() ? "Library" : ".baselib";
-        _path = Path.Combine(appData, libFolder, _path, filename);
+        _path = Path.Combine(OS.GetUserDataDir(), "mod_configs", filename);
 
         CheckConfigProperties();
         Init();
@@ -62,230 +110,413 @@ public abstract partial class ModConfig
         ConfigProperties.Clear();
         foreach (var property in configType.GetProperties())
         {
-            if (!property.CanRead || !property.CanWrite || property.GetMethod?.IsStatic != true) continue;
+            if (property.GetCustomAttribute<ConfigIgnoreAttribute>() != null) continue;
+            if (!property.CanRead || !property.CanWrite) continue;
+            if (property.GetMethod?.IsStatic != true)
+            {
+                ModConfigLogger.Warn($"Ignoring {_modConfigName} property {property.Name}: only static properties are supported");
+                continue;
+            }
+
             ConfigProperties.Add(property);
         }
     }
-    
+
+    public T? GetDefaultValue<T>(string propertyName)
+    {
+        if (_defaultValues.TryGetValue(propertyName, out var val) && val is T typedValue)
+        {
+            return typedValue;
+        }
+
+        return default;
+    }
+
+    protected void RestoreDefaultsNoConfirm()
+    {
+        foreach (var property in ConfigProperties)
+        {
+            var defaultValue = GetDefaultValue<object?>(property.Name);
+            property.SetValue(null, defaultValue);
+        }
+
+        Save();
+        OnConfigReloaded?.Invoke();
+    }
+
     public abstract void SetupConfigUI(Control optionContainer);
 
     private void Init()
     {
-        //Check for existing config file.
-        //If it doesn't exist, save it. If it does, laod it.
-        _ = File.Exists(_path) ? Load() : Save();
+        foreach (var property in ConfigProperties)
+        {
+            _defaultValues.TryAdd(property.Name, property.GetValue(null));
+        }
+
+        if (File.Exists(_path)) Load();
+        else Save(); // Save default values
     }
 
     public void Changed()
     {
         ConfigChanged?.Invoke(this, EventArgs.Empty);
     }
-    
-    //Would be slightly more straightforward to directly serialize/deserialize the class,
-    //But it would require slightly more setup on the user's part.
-    private bool _fileActive = false;
-    
-    public async Task Save()
+
+    /// <summary>
+    /// Static helper to reload your mod's config, for when you don't have easy access to the instance.
+    /// </summary>
+    /// <typeparam name="T">Your ModConfig subclass</typeparam>
+    /// <example><code>
+    /// internal class MyConfig : SimpleModConfig { ... }
+    /// ModConfig.Load&lt;MyConfig&gt;();
+    /// </code></example>
+    public static void Load<T>() where T : ModConfig
     {
-        if (_fileActive) return;
-        
-        _fileActive = true;
-        
-        Dictionary<string, string> values = [];
-        foreach (var property in ConfigProperties)
+        ModConfigRegistry.Get<T>()?.Load();
+    }
+
+    /// <summary>
+    /// <para>Save after <paramref name="delayMs"/> ms, unless SaveDebounced was called again during the delay, in which
+    /// case the old request is canceled and the new one replaces it.</para>
+    /// <para>Note that you ONLY ever need to call this if you yourself modify the properties at runtime. BaseLib will
+    /// always save when the user changes something in the settings screen.</para>
+    /// </summary>
+    /// <typeparam name="T">Your ModConfig subclass</typeparam>
+    /// <example><code>
+    /// internal class MyConfig : SimpleModConfig { ... }
+    /// ModConfig.SaveDebounced&lt;MyConfig&gt;();
+    /// </code></example>
+    public static void SaveDebounced<T>(int delayMs = 1000) where T : ModConfig
+    {
+        ModConfigRegistry.Get<T>()?.SaveDebounced(delayMs);
+    }
+
+    /// <summary>
+    /// <para>Save after <paramref name="delayMs"/> ms, unless SaveDebounced was called again during the delay, in which case
+    /// the old request is canceled and the new one replaces it.</para>
+    /// <para>Note that you ONLY ever need to call this if you yourself modify the properties at runtime. BaseLib will always
+    /// save when the user changes something in the settings screen.</para>
+    /// </summary>
+    public void SaveDebounced(int delayMs = 1000) => SaveDebouncedInternal(delayMs);
+
+    private async void SaveDebouncedInternal(int delayMs = 1000)
+    {
+        try
         {
-            var value = property.GetValue(null);
-            if (value != null) values.Add(property.Name, value.ToString() ?? string.Empty);
+            // Cancel the previous request, if any, prior to replacing it
+            _saveDebounceToken?.Cancel();
+            _saveDebounceToken?.Dispose();
+
+            _saveDebounceToken = new CancellationTokenSource();
+            var token = _saveDebounceToken.Token;
+            await Task.Delay(delayMs, token);
+
+            await _saveLock.WaitAsync(token);
+            try
+            {
+                Save();
+            }
+            finally
+            {
+                _saveLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Another save request came in to replace this one; this is fully expected
+        }
+        catch (Exception ex)
+        {
+            ModConfigLogger.Error($"Failed to save config for {_modConfigName}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Immediately save the current configuration to disk. Prefer using <see cref="SaveDebounced"/> (on the instance or
+    /// its static variant) instead unless you absolutely must save *now*. Indeed, using SaveDebounced(0) is likely still
+    /// better than calling this directly.<br/>
+    /// Using both is not recommended and may cause issues with locking/hangs.
+    /// </summary>
+    public void Save()
+    {
+        if (_savingDisabled)
+        {
+            // No GUI error here, because that would've been shown already when _savingDisabled was set.
+            ModConfigLogger.Warn($"Skipping save for {_modConfigName} because the config file is currently in a corrupted, read-only state.");
+            return;
+        }
+
+        Dictionary<string, string> values = [];
+
+        try
+        {
+            foreach (var property in ConfigProperties)
+            {
+                var value = property.GetValue(null);
+                var converter = TypeDescriptor.GetConverter(property.PropertyType);
+                var stringValue = converter.ConvertToInvariantString(value);
+
+                if (stringValue != null)
+                    values.Add(property.Name, stringValue);
+                else
+                {
+                    ModConfigLogger.Warn(
+                        $"Failed to convert {_modConfigName} property {property.Name} to string for saving; " +
+                        "it will be omitted.");
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // During testing, I have never seen an exception here, but let's avoid a game crash/menu hang, etc.
+            ModConfigLogger.Error($"Failed to save config {_modConfigName}: unknown error during conversion.", false);
+            return;
         }
 
         try
         {
             new FileInfo(_path).Directory?.Create();
-            await using var fileStream = File.Create(_path);
-            await JsonSerializer.SerializeAsync(fileStream, values);
+            using var fileStream = File.Create(_path);
+            JsonSerializer.Serialize(fileStream, values, JsonOptions);
         }
         catch (Exception e)
         {
-            MainFile.Logger.Error($"Failed to save config {GetType().Name};");
-            MainFile.Logger.Error(e.ToString());
+            ModConfigLogger.Error($"Failed to save config {_modConfigName}: {e.Message}");
+        }
+    }
+
+    public void Load()
+    {
+        if (!File.Exists(_path))
+        {
+            ModConfigLogger.Error($"Load for {_modConfigName} failed. File not found: {_path}");
+            return;
         }
 
-        _fileActive = false;
-    }
-    
-    public async Task Load()
-    {
-        if (_fileActive ||!File.Exists(_path)) return;
-        
-        _fileActive = true;
-        var hadError = false;
-        
+        // Missing fields or bad values (safe to overwrite the config if true)
+        var hasSoftErrors = false;
+
+        // Hard errors disable saving (until the next successful load)
+        _savingDisabled = false;
+
         try
         {
-            await using var fileStream = File.OpenRead(_path);
-            var values = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(fileStream);
+            Dictionary<string, string>? values;
+            using (var fileStream = File.OpenRead(_path))
+            {
+                values = JsonSerializer.Deserialize<Dictionary<string, string>>(fileStream);
+            }
 
-            if (values != null)
+            if (values == null)
+            {
+                ModConfigLogger.Warn($"Config file {_modConfigName} was empty or null. Will re-save using default values.");
+                hasSoftErrors = true;
+            }
+            else
             {
                 foreach (var property in ConfigProperties)
                 {
-                    if (values.TryGetValue(property.Name, out var value))
+                    if (!values.TryGetValue(property.Name, out var value))
                     {
-                        var converter = TypeDescriptor.GetConverter(property.PropertyType);
-                        try
-                        {
-                            var configVal = converter.ConvertFromString(value);
-                            if (configVal == null)
-                            {
-                                MainFile.Logger.Warn($"Failed to load saved config value \"{value}\" for property {property.Name}");
-                                hadError = true;
-                                continue;
-                            }
-                        
-                            var oldVal = property.GetValue(null);
-                            if (!configVal.Equals(oldVal))
-                            {
-                                property.SetValue(null, configVal);
-                            }
-                        }
-                        catch (Exception)
-                        {
-                            MainFile.Logger.Warn($"Failed to load saved config value \"{value}\" for property {property.Name}");
-                            hadError = true;
-                        }
+                        // Missing value; might be due to a new mod version, etc. Re-save later to fill it in.
+                        ModConfigLogger.Warn($"Config {_modConfigName} has no value for {property.Name}; will re-save to fill in the default.");
+                        hasSoftErrors = true;
+                        continue;
                     }
+
+                    if (!TryApplyPropertyValue(property, value)) hasSoftErrors = true;
                 }
-                
-                MainFile.Logger.Info($"Loaded config {GetType().Name} successfully");
+
+                if (hasSoftErrors)
+                    ModConfigLogger.Warn($"Loaded config {_modConfigName} with some missing or invalid fields.");
             }
         }
-        catch (Exception)
+        catch (JsonException jsonEx)
         {
-            MainFile.Logger.Error("Failed to load config; most likely config types were changed.");
-            hadError = true;
+            // Unlikely to happen except for people who have modified the file manually, so let's be verbose and show in GUI.
+            var locationText = jsonEx.LineNumber.HasValue
+                ? $"Line {jsonEx.LineNumber + 1}, position {jsonEx.BytePositionInLine + 1}"
+                : "unknown line";
+            ModConfigLogger.Error($"Failed to parse config file for {_modConfigName}. The JSON is likely invalid.\n" +
+                                  $"File path: {_path}\n" +
+                                  $"Error location: {locationText}");
+            ModConfigLogger.Warn("Config saving has been DISABLED for this mod to protect any manual edits.", true);
+            _savingDisabled = true;
+            return;
         }
-        
-        _fileActive = false;
-
-        if (hadError)
+        catch (Exception e)
         {
-            MainFile.Logger.Error("Error occured loading config; saving new config.");
-            await Save();
+            ModConfigLogger.Error($"Unexpected error loading config {_modConfigName}: {e.Message}");
+            return;
+        }
+
+        if (hasSoftErrors && !_savingDisabled)
+        {
+            ModConfigLogger.Warn($"Saving fresh config for {_modConfigName} to correct soft errors (missing fields, invalid fields).");
+            Save();
         }
     }
 
-    private string GetLabelText(PropertyInfo property)
+    // Convert a single value and update the property. Return true on success, false on failure.
+    private static bool TryApplyPropertyValue(PropertyInfo property, string value)
     {
-        var prefix = GetType().GetPrefix();
-        var loc = LocString.GetIfExists("settings_ui", prefix + StringHelper.Slugify(property.Name) + ".title");
-        return loc != null ? loc.GetFormattedText() : property.Name;
+        try
+        {
+            var converter = TypeDescriptor.GetConverter(property.PropertyType);
+            var configVal = converter.ConvertFromInvariantString(value);
+
+            if (configVal == null)
+            {
+                ModConfigLogger.Warn($"Failed to load saved config value \"{value}\" for property {property.Name}:" +
+                                     "Converter returned null.");
+                return false;
+            }
+
+            var oldVal = property.GetValue(null);
+            if (!configVal.Equals(oldVal))
+            {
+                property.SetValue(null, configVal);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ModConfigLogger.Warn($"Failed to load saved config value \"{value}\" for property {property.Name}. " +
+                                 $"Error: {ex.Message}");
+            return false;
+        }
     }
 
-    public NConfigTickbox MakeToggleOption(Control parent, PropertyInfo property)
+    protected string GetLabelText(string labelName)
     {
-        //format varName. Or support localization keys. Check defining namespace.
-        MarginContainer container = MakeOptionContainer(parent, "Toggle_" + property.Name, GetLabelText(property));
-        
-        var tickbox = new NConfigTickbox().TransferAllNodes(SceneHelper.GetScenePath("screens/settings_tickbox"));
+        var loc = LocString.GetIfExists("settings_ui", $"{ModPrefix}{StringHelper.Slugify(labelName)}.title");
+        return loc != null ? loc.GetFormattedText() : labelName;
+    }
+
+    protected static string GetBaseLibLabelText(string labelName)
+    {
+        var loc = LocString.GetIfExists("settings_ui", $"BASELIB-{StringHelper.Slugify(labelName)}.title");
+        return loc != null ? loc.GetFormattedText() : labelName;
+    }
+
+    /// <summary>
+    /// Creates a raw control, with no layout (label, margins), no automatic hover tip, etc.<br/>
+    /// Use the Create*Option methods instead unless you need a custom layout (or use them, and customize them).
+    /// </summary>
+    /// <param name="property">The property this control is bound to. Fetch with e.g. GetType().GetProperty() in
+    /// a ModConfig.</param>
+    protected NConfigTickbox CreateRawTickboxControl(PropertyInfo property)
+    {
+        var tickbox = new NConfigTickbox();
         tickbox.Initialize(this, property);
-        
-        container.AddChild(tickbox);
         return tickbox;
     }
 
-    private static readonly FieldInfo DropdownNode = AccessTools.DeclaredField(typeof(NDropdownPositioner), "_dropdownNode");
-    public NDropdownPositioner MakeDropdownOption(Control parent, PropertyInfo property)
+    /// <inheritdoc cref="CreateRawTickboxControl"/>
+    protected NConfigSlider CreateRawSliderControl(PropertyInfo property)
     {
-        MarginContainer container = MakeOptionContainer(parent, "Dropdown_" + property.Name, GetLabelText(property));
+        var slider = new NConfigSlider();
+        slider.Initialize(this, property);
+        return slider;
+    }
 
-        var dropdown = new NConfigDropdown().TransferAllNodes(SceneHelper.GetScenePath("screens/settings_dropdown"));
-        
-        //Generate dropdown items
-        var items = MakeDropdownItems(property, out var currentIndex);
-        dropdown.SetItems(items, currentIndex);
-        
+    /// <inheritdoc cref="CreateRawTickboxControl"/>
+    protected NConfigLineEdit CreateRawLineEditControl(PropertyInfo property)
+    {
+        var lineEdit = new NConfigLineEdit();
+        lineEdit.Initialize(this, property);
+        return lineEdit;
+    }
+
+    /// <summary>
+    /// Creates a raw button control. You may want <see cref="SimpleModConfig.CreateButton" /> instead.
+    /// </summary>
+    /// <param name="labelText">The text to place on the button</param>
+    /// <param name="onPressed">Action to perform when the user clicks/presses the button.</param>
+    protected NConfigButton CreateRawButtonControl(string labelText, Action onPressed)
+    {
+        var button = new NConfigButton();
+        button.Initialize(labelText, onPressed);
+        return button;
+    }
+
+    private static readonly FieldInfo DropdownNode = AccessTools.DeclaredField(typeof(NDropdownPositioner), "_dropdownNode");
+    /// <inheritdoc cref="CreateRawTickboxControl"/>
+    protected NDropdownPositioner CreateRawDropdownControl(PropertyInfo property)
+    {
+        var dropdown = new NConfigDropdown();
+        dropdown.Initialize(this, property, ModPrefix, Changed);
+        dropdown.SetFromProperty();
+
         var dropdownPositioner = new NDropdownPositioner();
-        dropdownPositioner.SetCustomMinimumSize(new(320, 64));
+        dropdownPositioner.SetCustomMinimumSize(new(324, 64));
         dropdownPositioner.FocusMode = Control.FocusModeEnum.All;
         dropdownPositioner.SizeFlagsHorizontal = Control.SizeFlags.ShrinkEnd;
         dropdownPositioner.SizeFlagsVertical = Control.SizeFlags.Fill;
+
         DropdownNode.SetValue(dropdownPositioner, dropdown);
 
         dropdownPositioner.AddChild(dropdown);
         dropdownPositioner.MouseFilter = Control.MouseFilterEnum.Ignore;
-        container.AddChild(dropdownPositioner);
 
         return dropdownPositioner;
     }
 
-    private List<NConfigDropdownItem.ConfigDropdownItem> MakeDropdownItems(PropertyInfo property, out int currentIndex)
+    /// <inheritdoc cref="CreateRawTickboxControl"/>
+    public static MegaRichTextLabel CreateRawLabelControl(string labelText, int fontSize)
     {
-        List<NConfigDropdownItem.ConfigDropdownItem> items = [];
-        var type = property.PropertyType;
-        var prefix = GetType().GetPrefix();
-        var currentValue = property.GetValue(null);
-        int count = 0;
-        currentIndex = 0;
-        
-        if (type.IsEnum)
-        {
-            foreach (var value in type.GetEnumValues())
-            {
-                if (currentValue != null && currentValue.Equals(value))
-                {
-                    currentIndex = count;
-                }
-                ++count;
-                var loc = LocString.GetIfExists("settings_ui", $"{prefix}{StringHelper.Slugify(property.Name)}.{value}");
-                items.Add(new(loc?.GetRawText() ?? value?.ToString() ?? "UNKNOWN", () => property.SetValue(null, value)));
-            }
-        }
-        else //Check for dropdown options attribute
-        {
-            throw new NotSupportedException("Dropdown only supports enum types currently");
-        }
-
-        return items;
-    }
-
-    protected static MarginContainer MakeOptionContainer(Control parent, string name, string labelText)
-    {
-        MarginContainer container = new();
-        container.Name = name;
-        container.AddThemeConstantOverride("margin_left", 12);
-        container.AddThemeConstantOverride("margin_right", 12);
-        container.MouseFilter = Control.MouseFilterEnum.Ignore;
-
         var kreonNormal = PreloadManager.Cache.GetAsset<Font>("res://themes/kreon_regular_shared.tres");
         var kreonBold = PreloadManager.Cache.GetAsset<Font>("res://themes/kreon_bold_shared.tres");
 
-        MegaRichTextLabel label = new();
-        label.Name = "Label";
-        label.Theme = PreloadManager.Cache.GetAsset<Theme>(SettingsTheme);
-        label.SetCustomMinimumSize(new(0, 64));
-        label.AddThemeFontSizeOverride("normal_font_size", 20);
-        label.AddThemeFontSizeOverride("bold_font_size", 20);
-        label.AddThemeFontSizeOverride("bold_italics_font_size", 20);
-        label.AddThemeFontSizeOverride("italics_font_size", 20);
-        label.AddThemeFontSizeOverride("mono_font_size", 20);
+        MegaRichTextLabel label = new()
+        {
+            Name = "Label",
+            Theme = PreloadManager.Cache.GetAsset<Theme>(SettingsTheme),
+            AutoSizeEnabled = false,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            FocusMode = Control.FocusModeEnum.None,
+            BbcodeEnabled = true,
+            ScrollActive = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            Text = labelText
+        };
+
         label.AddThemeFontOverride("normal_font", kreonNormal);
         label.AddThemeFontOverride("bold_font", kreonBold);
-        label.MouseFilter = Control.MouseFilterEnum.Ignore;
+        label.AddThemeFontSizeOverrideAll(fontSize);
 
-        label.BbcodeEnabled = true;
-        label.ScrollActive = false;
-        label.VerticalAlignment = VerticalAlignment.Center;
-
-        container.AddChild(label);
-        label.Owner = container;
-        label.Text = labelText;
-
-        parent.AddChild(container);
-        container.Owner = parent;
-        
-        return container;
+        return label;
     }
 
-    [GeneratedRegex("[^a-zA-Z0-9_]")]
+    protected static ColorRect CreateDividerControl()
+    {
+        return new ColorRect
+        {
+            Name = "Divider",
+            CustomMinimumSize = new Vector2(0, 2),
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Color = new Color(0.909804f, 0.862745f, 0.745098f, 0.25098f)
+        };
+    }
+
+    public static void ShowAndClearPendingErrors()
+    {
+        var pendingMessages = ModConfigLogger.PendingUserMessages;
+        if (pendingMessages.Count <= 0) return;
+
+        var errorPopup = NErrorPopup.Create("Mod configuration error",
+            string.Join('\n', pendingMessages), false);
+        if (errorPopup == null || NModalContainer.Instance == null) return;
+        NModalContainer.Instance.Add(errorPopup);
+
+        var vertPopup = errorPopup.GetNodeOrNull<NVerticalPopup>("VerticalPopup");
+        if (vertPopup == null) return;
+        vertPopup.BodyLabel.AddThemeFontSizeOverrideAll(22);
+
+        pendingMessages.Clear();
+    }
+
+    [GeneratedRegex("[^a-zA-Z0-9_.]")]
     private static partial Regex SpecialCharRegex();
 }

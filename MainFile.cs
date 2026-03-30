@@ -1,9 +1,8 @@
-using System;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using BaseLib.Config;
-using BaseLib.Config.UI;
 using BaseLib.Patches.Content;
-using Godot;
+using BaseLib.Utils.NodeFactories;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Modding;
 
@@ -19,6 +18,8 @@ public static class MainFile
     public static void Initialize()
     {
         Libgcc();
+
+        Godot.Bridge.ScriptManagerBridge.LookupScriptsInAssembly(Assembly.GetExecutingAssembly());
         
         ModConfigRegistry.Register(ModId, new BaseLibConfig());
         
@@ -29,6 +30,8 @@ public static class MainFile
         TheBigPatchToCardPileCmdAdd.Patch(harmony);
 
         harmony.PatchAll();
+        
+        NodeFactory.Init();
     }
 
     //Hopefully temporary fix for linux

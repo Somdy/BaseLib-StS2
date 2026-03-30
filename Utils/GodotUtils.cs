@@ -1,3 +1,4 @@
+using BaseLib.Utils.NodeFactories;
 using Godot;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Nodes.Combat;
@@ -6,36 +7,51 @@ namespace BaseLib.Utils;
 
 public static class GodotUtils
 {
+    /// <summary>
+    /// Creatures an NCreatureVisuals from an image.
+    /// </summary>
+    /// <param name="path">Filepath to an image that can be loaded as a Texture2D.</param>
+    /// <returns></returns>
+    [Obsolete("Use NodeFactory<NCreatureVisuals>.CreateFromResource instead.")]
+    public static NCreatureVisuals CreatureVisualsFromImage(string path)
+    {
+        if (!ResourceLoader.Exists(path))
+            throw new Exception("$Attempted to create NCreatureVisuals from path that doesn't exist {path}");
+            
+        var img = PreloadManager.Cache.GetTexture2D(path);
+        return NodeFactory<NCreatureVisuals>.CreateFromResource(img);
+    }
+    
+    [Obsolete("Use NodeFactory<NCreatureVisuals>.CreateFromScene instead.")]
     public static NCreatureVisuals CreatureVisualsFromScene(string path)
     {
-        Node n = PreloadManager.Cache.GetScene(path).Instantiate();
-        if (n is NCreatureVisuals visuals)
-        {
-            MainFile.Logger.Info("Visuals are NCreatureVisuals, returning directly");
-            return visuals;
-        }
-        MainFile.Logger.Info("Visuals are not NCreatureVisuals, attempting conversion");
-        
-        var visualsNode = new NCreatureVisuals();
-        TransferNodes(visualsNode, n, "Visuals", "Bounds", "IntentPos", "CenterPos", "OrbPos", "TalkPos");
-
-        return visualsNode;
+        return NodeFactory<NCreatureVisuals>.CreateFromScene(path);
     }
 
     public static T TransferAllNodes<T>(this T obj, string sourceScene, params string[] uniqueNames) where T : Node
     {
-        TransferNodes(obj, PreloadManager.Cache.GetScene(sourceScene).Instantiate(), uniqueNames);
+        var target = PreloadManager.Cache.GetScene(sourceScene).Instantiate();
+        var missing = TransferNodes(obj, target, uniqueNames);
+        if (missing.Count > 0)
+        {
+            MainFile.Logger.Warn($"Created {target.GetType().FullName} missing required children {string.Join(" ", missing)}");
+        }
         return obj;
     }
     
 
-    private static void TransferNodes(Node target, Node source, params string[] names)
+    private static List<string> TransferNodes(Node target, Node source, params string[] names)
     {
-        TransferNodes(target, source, true, names);
+        return TransferNodes(target, source, true, names);
     }
-    private static void TransferNodes(Node target, Node source, bool uniqueNames, params string[] names)
+    private static List<string> TransferNodes(Node target, Node source, bool uniqueNames, params string[] names)
     {
         target.Name = source.Name;
+
+        /*if (target is Control targetControl && source is Control sourceControl)
+        {
+            transfer node properties?
+        }*/
 
         List<string> requiredNames = [.. names];
         foreach (var child in source.GetChildren())
@@ -48,12 +64,8 @@ public static class GodotUtils
             SetChildrenOwner(target, child);
         }
 
-        if (requiredNames.Count > 0)
-        {
-            MainFile.Logger.Warn($"Created {target.GetType().FullName} missing required children {string.Join(" ", requiredNames)}");
-        }
-
         source.QueueFree();
+        return requiredNames;
     }
 
     private static void SetChildrenOwner(Node target, Node child)
